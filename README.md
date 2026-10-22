@@ -17,7 +17,7 @@ flowchart LR
 - **服务器零落盘**：ws tracker（offer/answer 信令）+ 一张码↔清单对照表，日志仅内存环形缓冲；字节全走 P2P（能打洞直连，打不洞走路由器上的自托管 TURN 中继，仍不出内网）。
 - **整夹上传/下载**：拖文件夹入页递归做种，接收端按原目录分组展示、按目录结构落盘；无目录能力的浏览器自动退为流式 zip。
 - **边收边写**：`file.stream()` 直落文件句柄或 OPFS 中转，整份不进内存；手机可用。
-- **老内核兼容**：esbuild 打包 target es2018，微信 X5 / 旧 iOS / 旧 Android WebView 可用；微信/QQ 内置浏览器自动引导跳系统浏览器。
+- **老内核兼容**：esbuild 打包 target es2017 + `globalThis`→`self`（Ch71 前没有 globalThis，裸用会让整包顶层 ReferenceError 一行不执行），覆盖 Chromium 55+/Safari 10.1+，微信 X5 / 旧 iOS / 旧 Android WebView（含学习通等内嵌老核）可用；微信/QQ 内置浏览器自动引导跳系统浏览器。
 - **传输内核** [WebTorrent](https://webtorrent.io)（浏览器间 WebRTC），服务端信令为 Go 标准库单二进制（`go:embed` 嵌入前端）。
 
 ## 构建

@@ -117,14 +117,18 @@ const common = {
   platform: 'browser',
   // 不设 target 时 esbuild 默认 esnext：源码与依赖里的 ?./??/class fields 原样进
   // bundle，Chrome 80 之前的内核（微信 X5 老核、iOS 13 以下、旧 Android WebView）
-  // 整包 SyntaxError——一行代码不执行，页面只剩 HTML 里静态的搜索框。es2018 降级
-  // 语法后覆盖 Chromium 63+/Safari 11.1+；API 不在此垫（顶层初始化没用新 API）。
-  target: ['es2018'],
+  // 整包 SyntaxError——一行代码不执行，页面只剩 HTML 里静态的搜索框。es2017 降级
+  // 语法（对象展开等 es2018 语法一并降）覆盖 Chromium 55+/Safari 10.1+（学习通等
+  // 内嵌 X5 老核Ch57 也能跑）；API 不在此垫（顶层初始化没用新 API）。
+  target: ['es2017'],
   alias,
   inject: ['./esbuild-shim.js'],
   define: {
     'process.env.NODE_ENV': '"production"',
-    'global': 'globalThis',
+    // 老核没有 globalThis（Ch71+）：一律换成 self，依赖里的 global 同理，
+    // 否则 bundle 顶层 ReferenceError，整包不执行（症状：只有静态搜索框）。
+    'global': 'self',
+    'globalThis': 'self',
     // ICE 服务器构建期注入：环境变量 ICE_SERVERS（JSON 数组字符串），缺省 []。
     // 部署自己的 STUN/TURN 时传，如：ICE_SERVERS='[{"urls":["turn:stun.example.com:3478"],
     // "username":"u","credential":"p"}]' make build。也可写在 scripts/local.env（git 忽略），
