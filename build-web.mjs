@@ -47,8 +47,6 @@ const lanPatch = {
       let t = await fs.readFile(args.path, 'utf8')
       if (args.path.includes('simple-peer')) {
         t = mustReplace(t, 'const MAX_BUFFERED_AMOUNT = 64 * 1024', 'const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024', 'MAX_BUFFERED_AMOUNT')
-        // trickle:false，offer 必须等齐候选。800ms 够本地 STUN，不够 TURN Allocate（401+重试）。
-        t = mustReplace(t, 'const ICECOMPLETE_TIMEOUT = 5 * 1000', 'const ICECOMPLETE_TIMEOUT = 2000', 'ICECOMPLETE_TIMEOUT')
       } else if (args.path.includes('websocket-tracker')) {
         // 多种同时 announce 会在共用 ws 上堆 once('connect')，默认 10 个就报警，续种卡死
         t = mustReplace(t,

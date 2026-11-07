@@ -606,14 +606,14 @@ func apiPeek(w http.ResponseWriter, r *http.Request) {
 
 // ---------- 负载采样:P2P 等待窗的服务端依据 ----------
 //
-// shareweb 决定「P2P 等多久再落 HTTP」(addTorrent 的就绪窗)时从
+// shareweb 决定「P2P 等多久再落 HTTP」时从
 // /api/health 拿 p2pWaitMs。webseed/zip 正从盘上直出大文件时把窗拉长:
 // 那会儿 HTTP 兜底又慢又占磁盘,而 P2P 建链多半只是慢而非死,值得等;
 // 空闲时维持短窗,兜底快进快出。
 
 const (
 	seedLoadWindow = time.Minute
-	waitIdle       = 8 * time.Second
+	waitIdle       = 15 * time.Second
 	waitBusy       = 20 * time.Second
 	waitHeavy      = 45 * time.Second
 )
@@ -706,6 +706,107 @@ func apiLog(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	io.WriteString(w, elog.dump(tail))
+}
+
+type p2pEvent struct {
+	Time    string `json:"time,omitempty"`
+	Page    string `json:"page"`
+	Session string `json:"session"`
+	IH      string `json:"ih,omitempty"`
+	Event   string `json:"event"`
+	Source  string `json:"source,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Local   string `json:"local,omitempty"`
+	Remote  string `json:"remote,omitempty"`
+	Elapsed int64  `json:"elapsed_ms,omitempty"`
+	Peers   int    `json:"peers,omitempty"`
+}
+
+var p2pLogFile *os.File
+var p2pLogMu sync.Mutex
+var p2pBuckets = struct {
+	sync.Mutex
+	m map[string]*bucket
+}{m: map[string]*bucket{}}
+
+func allowP2PLog(ip string) bool {
+	p2pBuckets.Lock()
+	defer p2pBuckets.Unlock()
+	now := float64(time.Now().Unix())
+	if len(p2pBuckets.m) >= 4096 {
+		for k, b := range p2pBuckets.m {
+			if now-b.last > 3600 {
+				delete(p2pBuckets.m, k)
+			}
+		}
+	}
+	b := p2pBuckets.m[ip]
+	if b == nil {
+		if len(p2pBuckets.m) >= 4096 {
+			return false
+		}
+		b = &bucket{tokens: 120, last: now}
+		p2pBuckets.m[ip] = b
+	}
+	if d := now - b.last; d > 0 {
+		b.tokens = minF(120, b.tokens+d*2)
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+func apiP2PEvent(w http.ResponseWriter, r *http.Request) {
+	if !allowP2PLog(clientIP(r)) {
+		http.Error(w, "rate limit", http.StatusTooManyRequests)
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		http.Error(w, "invalid content type", http.StatusBadRequest)
+		return
+	}
+	var e p2pEvent
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&e); err != nil {
+		http.Error(w, "invalid event", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		http.Error(w, "invalid event", http.StatusBadRequest)
+		return
+	}
+	valid := func(s string, choices ...string) bool {
+		for _, v := range choices {
+			if s == v {
+				return true
+			}
+		}
+		return false
+	}
+	if !valid(e.Page, "share", "drop") || len(e.Session) != 12 || !validIH(e.Session+strings.Repeat("0", 28)) ||
+		(e.IH != "" && !validIH(e.IH)) || !valid(e.Event, "start", "source", "route", "complete", "handoff", "fallback", "error", "tracker_warning") ||
+		!valid(e.Source, "", "local", "peer", "http") || !valid(e.Reason, "", "timeout", "no_peer", "quota", "cancel", "torrent", "network", "other") ||
+		!valid(e.Local, "", "host", "srflx", "prflx", "relay", "unknown") || !valid(e.Remote, "", "host", "srflx", "prflx", "relay", "unknown") ||
+		e.Elapsed < 0 || e.Elapsed > 86400000 || e.Peers < 0 || e.Peers > 10000 || e.Time != "" {
+		http.Error(w, "invalid event", http.StatusBadRequest)
+		return
+	}
+	e.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	data, _ := json.Marshal(e)
+	elog.add("info", "p2p %s", data)
+	p2pLogMu.Lock()
+	if p2pLogFile != nil {
+		if _, err := fmt.Fprintln(p2pLogFile, string(data)); err != nil {
+			log.Printf("p2p log: %v", err)
+		}
+	}
+	p2pLogMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ---------- ws tracker（bittorrent-tracker WebSocket 协议） ----------
@@ -1361,6 +1462,7 @@ func main() {
 	mfile := flag.String("mfile", "", "运行期在 /app/manifest.json 提供的清单文件路径")
 	webroot := flag.String("webroot", "", "share 文件根目录（启用 share 主机分流，站点根路径即 webseed，带访问日志）")
 	logmax := flag.Int("logmax", 25<<20, "内存日志字节上限")
+	p2pLogPath := flag.String("p2p-log", "", "P2P 事件 JSONL 文件（默认仅内存日志）")
 	flag.Parse()
 	elog.max = *logmax
 
@@ -1374,6 +1476,14 @@ func main() {
 		}
 		return
 	}
+	if *p2pLogPath != "" {
+		var err error
+		p2pLogFile, err = os.OpenFile(*p2pLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			log.Fatalf("打开 P2P 日志: %v", err)
+		}
+		defer p2pLogFile.Close()
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /tracker", handleTrackerWS)
@@ -1382,6 +1492,7 @@ func main() {
 	mux.HandleFunc("POST /api/rooms/{code}/remove", apiRemove)
 	mux.HandleFunc("GET /api/code", apiPeek)
 	mux.HandleFunc("GET /api/health", apiHealth)
+	mux.HandleFunc("POST /api/p2p-events", apiP2PEvent)
 	mux.HandleFunc("GET /api/log", apiLog)
 
 	// share 前端（/app/）：嵌入的 shareweb + 磁盘上的 manifest.json
@@ -1505,6 +1616,7 @@ func main() {
 		smux.HandleFunc("GET /app/manifest.json", serveManifest)
 		// share 站的 /api/* 默认全 404,单放 /api/health:前端要从这里
 		// 拿 p2pWaitMs 决定「P2P 等多久再落 HTTP」(同源,不跨站)
+		smux.HandleFunc("POST /api/p2p-events", apiP2PEvent)
 		smux.HandleFunc("GET /api/health", apiHealth)
 		smux.HandleFunc("GET /app/", func(w http.ResponseWriter, r *http.Request) {
 			noStore(w, *debug)

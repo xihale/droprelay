@@ -23,6 +23,49 @@ export function wtOpts() {
   }
 }
 
+const p2pSession = Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
+let p2pLogWarned = false
+
+export function p2pEvent(page, event, ih, details = {}) {
+  const data = { page, session: p2pSession, event, ...details }
+  if (ih) data.ih = ih
+  if (data.elapsed_ms != null) data.elapsed_ms = Math.min(data.elapsed_ms, 86400000)
+  const warn = () => { if (!p2pLogWarned) { p2pLogWarned = true; console.warn('[p2p] 事件上报不可用') } }
+  fetch('/api/p2p-events', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data), keepalive: true,
+  }).then(r => { if (!r.ok) warn() }).catch(warn)
+}
+
+export function p2pReason(err) {
+  const msg = String(err && err.message || '')
+  if (/取消|abort/i.test(msg)) return 'cancel'
+  if (/超时|timeout/i.test(msg)) return 'timeout'
+  if (/quota|配额|存储不足/i.test(msg)) return 'quota'
+  if (/network|网络|fetch/i.test(msg)) return 'network'
+  return 'other'
+}
+
+export async function p2pRoute(page, ih, torrent) {
+  try {
+    for (const peer of torrent._peers.values()) {
+      const pc = peer.conn && peer.conn._pc
+      if (!pc) continue
+      const stats = await pc.getStats()
+      let pair
+      stats.forEach(s => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId) })
+      if (!pair) stats.forEach(s => { if (s.type === 'candidate-pair' && s.state === 'succeeded' && s.nominated) pair = s })
+      if (!pair) continue
+      const candidateType = id => {
+        const c = stats.get(id)
+        return c && ['host', 'srflx', 'prflx', 'relay'].includes(c.candidateType) ? c.candidateType : 'unknown'
+      }
+      p2pEvent(page, 'route', ih, { local: candidateType(pair.localCandidateId), remote: candidateType(pair.remoteCandidateId) })
+      return
+    }
+  } catch { /* 浏览器不支持统计时仍保留选源日志 */ }
+}
+
 // 个位数～十位数做种：不掐人、webseed 一路顺序打 USB、
 // 块大所以内存只缓存 2 块（默认 20 块 × 32MB 会把手机打爆）。
 export function swarmOpts() {
@@ -30,17 +73,17 @@ export function swarmOpts() {
 }
 
 // P2P 等待窗:服务器正忙着从盘上直出文件时拉长——那会儿 HTTP 兜底又慢
-// 又占盘,P2P 建链多半只是慢而非死,值得等;空闲维持 8s 快进快出。
+// 又占盘,P2P 建链多半只是慢而非死,值得等;空闲等 15s 覆盖双方 ICE 收集。
 // 策略在服务端算好(p2pWaitMs 字段),这里 15s 缓存一次;端点拿不到就
 // 沿用旧值——服务器不可达时 HTTP 兜底同样要悬,没必要反复打。
-let waitHint = { at: 0, ms: 8000 }
+let waitHint = { at: 0, ms: 15000 }
 export async function p2pWaitMs() {
   const now = Date.now()
   if (now - waitHint.at < 15000) return waitHint.ms
   waitHint.at = now
   try {
-    const r = await fetch('/api/health', { cache: 'no-store' })
-    const j = await r.json()
+    const r = await withTimeout(fetch('/api/health', { cache: 'no-store' }), 2000)
+    const j = await withTimeout(r.json(), 2000)
     if (Number.isFinite(j.p2pWaitMs)) waitHint.ms = Math.min(Math.max(j.p2pWaitMs, 0), 120000)
   } catch { /* 旧值兜底 */ }
   return waitHint.ms

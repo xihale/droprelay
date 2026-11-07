@@ -16,7 +16,7 @@
 'use strict'
 
 import WebTorrent from 'webtorrent'
-import { TRACKER, wtOpts, swarmOpts, p2pWaitMs, pieceLenFromTorrent, emptyBitfield, OneFileStore, withTimeout, human, canDirPicker, canSavePicker, fsSink, testSink, memSink, saveBlob, makeStop, drainReader } from '../common/shared.js'
+import { TRACKER, wtOpts, swarmOpts, p2pWaitMs, p2pEvent, p2pReason, p2pRoute, pieceLenFromTorrent, emptyBitfield, OneFileStore, withTimeout, human, canDirPicker, canSavePicker, fsSink, testSink, memSink, saveBlob, makeStop, drainReader } from '../common/shared.js'
 
 const $ = id => document.getElementById(id)
 const params = new URLSearchParams(location.search)
@@ -89,7 +89,7 @@ client.on('error', err => {
   console.warn('[webtorrent]', err)
   for (const [ih, t] of st.torrents) if (t.destroyed) st.torrents.delete(ih) // 炸掉的种子出池，别赖成僵尸
 })
-client.on('warning', () => { /* tracker 单点抖动不必理会 */ })
+client.on('warning', err => { console.warn('[tracker]', err); p2pEvent('share', 'tracker_warning', '', { reason: p2pReason(err) }) })
 
 /* ---------- 小工具 ---------- */
 
@@ -575,14 +575,10 @@ async function probeHave() {
 
 let addQ = Promise.resolve()
 
-// 连续「探完无源」计数：源不在线时，文件夹批量下载别每个文件都干等 announce/握手——
-// 连空两次，后面的直接走 HTTP；任一 tracker 报「有种」即清零，自动恢复探测。
-let deadStreak = 0
 
 function addTorrent(e, cb) {
   addQ = addQ.then(async () => {
-    // 就绪窗动态:服务器忙(在直出大文件)时拉长,P2P 建链慢一步也等得起;
-    // 空闲维持 8s,HTTP 兜底快进快出。见 shared.js p2pWaitMs。
+    // torrent 初始化和 peer 建链各自有上限，避免异常卡住下载队列。
     const waitMs = await p2pWaitMs()
     return new Promise(done => {
     const buf = b64ToBuf(e.torrent)
@@ -615,16 +611,6 @@ function addTorrent(e, cb) {
     }, 50)
     try {
       const t = client.add(buf, opts)
-      t.once('metadata', () => {
-        const tr = t.discovery && t.discovery.tracker
-        if (tr && !t._seedHook) {
-          t._seedHook = true
-          tr.on('update', data => {
-            t._seeds = Number(data.complete) || 0
-            if (t._seeds > 0) deadStreak = 0 // 有种了：恢复后续文件的 P2P 探测
-          })
-        }
-      })
       t.once('ready', () => { clearTimeout(t0); st.torrents.set(e.ih, t); finish(t) })
       t.once('error', err => {
         if (!/duplicate/i.test(err && err.message || '')) { clearTimeout(t0); finish() }
@@ -963,6 +949,7 @@ async function dlWorker(agg) {
     if (!f || !st.active.has(k)) continue // 完成或已放弃的跳过
     try {
       if (!TESTDUMP && await storageTooTight(f.entry.size)) {
+        p2pEvent('share', 'fallback', f.entry.ih, { source: 'http', reason: 'quota' })
         // 块注定放不下：直链总有路（不记 have——没有块可续种）
         await directFallback(f)
         st.active.delete(k)
@@ -982,6 +969,7 @@ async function dlWorker(agg) {
     } catch (e) {
       if (e && e.message === '取消') continue
       if (quotaish(e)) {
+        p2pEvent('share', 'fallback', f.entry.ih, { source: 'http', reason: 'quota' })
         // 半路爆配额（OPFS 块写满）：P2P 装不下，直链总有路
         st.active.delete(k)
         try {
@@ -992,6 +980,7 @@ async function dlWorker(agg) {
           continue
         } catch (e2) { e = e2 }
       }
+      p2pEvent('share', 'error', f.entry.ih, { reason: p2pReason(e) })
       st.active.delete(k)
       st.fail.add(k)
       renderRow(f)
@@ -1005,6 +994,7 @@ async function dlWorker(agg) {
 function hasP2P(t) {
   return t.wires.some(w => {
     if (w.type === 'webSeed' || w.destroyed) return false
+    if (w.isSeeder) return true
     const b = w.peerPieces
     const buf = b && (b.buffer || b)
     if (!buf || !buf.length) return false
@@ -1013,31 +1003,32 @@ function hasP2P(t) {
   })
 }
 
-function seedersOf(t) {
-  const tr = t.discovery && t.discovery.tracker
-  if (!tr) return Promise.resolve(0)
-  return new Promise(res => {
-    const onUp = data => { cleanup(); res(Number(data.complete) || 0) }
-    const timer = setTimeout(() => { cleanup(); res(0) }, 800)
-    const cleanup = () => { clearTimeout(timer); tr.removeListener('update', onUp) }
-    tr.once('update', onUp)
-  })
-}
-
 function waitPeer(t, ms) {
   if (hasP2P(t)) return Promise.resolve(true)
   return new Promise(res => {
+    const armed = new Map()
+    let settled = false
     const timer = setTimeout(() => stop(false), ms)
     const stop = ok => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       t.removeListener('wire', onWire)
+      for (const [w, handlers] of armed) {
+        w.removeListener('bitfield', handlers.hit)
+        w.removeListener('have', handlers.hit)
+        w.removeListener('have-all', handlers.all)
+      }
       res(ok || hasP2P(t))
     }
     const arm = w => {
-      if (!w || w.type === 'webSeed' || w.destroyed) return
+      if (settled || !w || w.type === 'webSeed' || w.destroyed || armed.has(w)) return
       const hit = () => { if (hasP2P(t)) stop(true) }
-      w.once('bitfield', hit)
-      w.once('have', hit)
+      const all = () => stop(true)
+      armed.set(w, { hit, all })
+      w.on('bitfield', hit)
+      w.on('have', hit)
+      w.on('have-all', all)
       hit()
     }
     const onWire = w => arm(w)
@@ -1049,14 +1040,10 @@ function waitPeer(t, ms) {
 async function pickSource(f) {
   if (st.have.has(f.entry.ih)) return 'local'
   let t
-  try { t = await addTorrentP(f.entry) } catch { return 'http' }
-  if (!t) return 'http' // 等待窗内没等到种子（含 duplicate 输家）：直链兜底
-  if (hasP2P(t)) { deadStreak = 0; return 'peer' }
-  if (deadStreak >= 2) return 'http' // 同批已连空两次：省掉每文件 2s 探测
-  const n = t._seeds != null ? t._seeds : await seedersOf(t)
-  if (n > 0 && await waitPeer(t, 1200)) { deadStreak = 0; return 'peer' }
-  deadStreak++
-  return 'http'
+  try { t = await addTorrentP(f.entry) } catch { f.p2pReason = 'torrent'; return 'http' }
+  if (!t) { f.p2pReason = 'torrent'; return 'http' }
+  f.p2pReason = 'no_peer'
+  return await waitPeer(t, await p2pWaitMs()) ? 'peer' : 'http'
 }
 
 // ih 的 have 账目：绿标 + 续保留期 + 申请持久化
@@ -1081,15 +1068,25 @@ function seedLater(e, file) {
 }
 
 async function recvFile(f) {
+  const started = Date.now()
+  p2pEvent('share', 'start', f.entry.ih)
   const src = await pickSource(f)
+  const t = st.torrents.get(f.entry.ih)
+  p2pEvent('share', 'source', f.entry.ih, { source: src, elapsed_ms: Date.now() - started, peers: t ? t.numPeers : 0, ...(src === 'http' ? { reason: f.p2pReason } : {}) })
+  if (src === 'peer' && t) p2pRoute('share', f.entry.ih, t)
   if (src === 'local' || src === 'peer') {
     try {
       await fromTorrent(f, src === 'peer')
-      markHave(f.entry) // P2P 的块本来就直接落 OneFileStore，即刻可续种
+      markHave(f.entry)
+      p2pEvent('share', 'complete', f.entry.ih, { source: src, elapsed_ms: Date.now() - started })
       return true
-    } catch { /* 本机/同学失败就改走 HTTP，用户总能拿到文件 */ }
+    } catch (err) {
+      p2pEvent('share', 'fallback', f.entry.ih, { source: 'http', reason: p2pReason(err), elapsed_ms: Date.now() - started })
+    }
   }
+  f.httpHandoff = false
   const file = await recvHttp(f)
+  p2pEvent('share', f.httpHandoff ? 'handoff' : 'complete', f.entry.ih, { source: 'http', elapsed_ms: Date.now() - started })
   if (!file) return false
   seedLater(f.entry, file)
   return true
@@ -1125,7 +1122,11 @@ async function markSeeded(e, blob) {
     try { t = await addTorrentP(e) } catch { t = null }
   }
   if (t && t.progress < 1) {
-    try { t._markAllVerified(); t._checkDone() } catch { /* */ }
+    try {
+      t._markAllVerified()
+      for (const wire of t.wires) for (let i = 0; i < t.pieces.length; i++) wire.have(i)
+      t._checkDone()
+    } catch { /* */ }
   }
   return true
 }
@@ -1226,6 +1227,7 @@ async function recvHttp(f) {
   if (!sink) {
     done()
     st.recvs.delete(cur)
+    f.httpHandoff = true
     triggerDownload(WEBSEED + encPath(f.entry.path), f.entry.name)
     f.got = f.entry.size
     renderRow(f)

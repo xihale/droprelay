@@ -13,7 +13,7 @@
 'use strict'
 
 import WebTorrent from 'webtorrent'
-import { TRACKER, wtOpts, swarmOpts, pieceLenOf, emptyBitfield, human, canDirPicker, canSavePicker, fsSink, testSink, memSink, opfsSink, makeStop, drainReader } from '../common/shared.js'
+import { TRACKER, wtOpts, swarmOpts, p2pEvent, p2pReason, p2pRoute, pieceLenOf, emptyBitfield, human, canDirPicker, canSavePicker, fsSink, testSink, memSink, opfsSink, makeStop, drainReader } from '../common/shared.js'
 
 const $ = id => document.getElementById(id)
 const params = new URLSearchParams(location.search)
@@ -60,6 +60,7 @@ function engine() {
   if (!client) {
     client = new WebTorrent(wtOpts())
     window.__client = client // 调试观测位
+    client.on('warning', err => p2pEvent('drop', 'tracker_warning', '', { reason: p2pReason(err) }))
   }
   return client
 }
@@ -979,7 +980,7 @@ function flushAddQueue() {
 }
 
 function watchTorrent(t, id) {
-  t.on('wire', w => { updateLink(); w.once('close', updateLink) }) // wire 断开也要收敛 p2p 标记
+  t.on('wire', w => { updateLink(); w.once('close', updateLink); p2pRoute('drop', t.infoHash, t) })
   t.on('close', () => { st.torrents.delete(id); updateLink() })
   t.on('error', () => {
     const f = st.files.get(id)
@@ -1158,13 +1159,17 @@ async function pumpDownloads() {
     const id = st.want.shift()
     const f = st.files.get(id)
     if (!f || f.done || f.fail) continue
+    const started = Date.now()
+    p2pEvent('drop', 'start', f.ih)
     try {
       await recvFile(f)
+      p2pEvent('drop', 'complete', f.ih, { source: 'peer', elapsed_ms: Date.now() - started })
       f.done = true
       f.tries = 0
       rowComplete(f.id)
       fails = 0
     } catch (e) {
+      p2pEvent('drop', 'error', f.ih, { reason: p2pReason(e), elapsed_ms: Date.now() - started })
       if (e && e.message === '取消') continue // 划走等主动取消：不算败、不重试
       fails++
       f.tries = (f.tries || 0) + 1

@@ -1768,3 +1768,44 @@ func TestSeedBegin(t *testing.T) {
 		t.Fatalf("300MB 应升 busy 档,得 %v", got)
 	}
 }
+
+func TestP2PEventLog(t *testing.T) {
+	p2pBuckets.Lock()
+	p2pBuckets.m = map[string]*bucket{}
+	p2pBuckets.Unlock()
+	file, err := os.CreateTemp(t.TempDir(), "p2p-*.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2pLogFile = file
+	t.Cleanup(func() { p2pLogFile = nil; file.Close() })
+	send := func(body string) int {
+		r := httptest.NewRequest("POST", "/api/p2p-events", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		apiP2PEvent(w, r)
+		return w.Code
+	}
+	valid := `{"page":"share","session":"012345abcdef","event":"source","source":"http","reason":"no_peer","elapsed_ms":15000}`
+	if got := send(valid); got != http.StatusNoContent {
+		t.Fatalf("valid event: %d", got)
+	}
+	if got := send(`{"page":"share","session":"012345abcdef","event":"source","reason":"secret\nmessage"}`); got != http.StatusBadRequest {
+		t.Fatalf("invalid reason: %d", got)
+	}
+	if got := send(`{"page":"share","session":"012345abcdef","event":"source","credential":"secret"}`); got != http.StatusBadRequest {
+		t.Fatalf("unknown field: %d", got)
+	}
+	data, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected one persisted event, got %d", len(lines))
+	}
+	var event p2pEvent
+	if err := json.Unmarshal([]byte(lines[0]), &event); err != nil || event.Time == "" || event.Reason != "no_peer" {
+		t.Fatalf("invalid persisted event: %s (%v)", lines[0], err)
+	}
+}
