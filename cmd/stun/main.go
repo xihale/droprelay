@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -109,27 +110,32 @@ func startServer(addr, user, pass, realm string, relay net.IP) (*turn.Server, st
 	lf.DefaultLogLevel = logging.LogLevelError
 	authKey := turn.GenerateAuthKey(user, realm, pass)
 	allocs := newAllocGate(perIPMaxAlloc, perIPAllocWindow)
+	rejectLog := newLogLimiter(30 * time.Second)
 
-	var srv *turn.Server
-	srv, err = turn.NewServer(turn.ServerConfig{
+	var srvPtr atomic.Pointer[turn.Server]
+	srv, err := turn.NewServer(turn.ServerConfig{
 		Realm:         realm,
 		LoggerFactory: lf,
 		AuthHandler: func(username, _ string, src net.Addr) ([]byte, bool) {
 			if username != user {
 				return nil, false
 			}
-			log.Printf("turn %s %s", username, src)
 			return authKey, true
 		},
 		QuotaHandler: func(_ string, _ string, src net.Addr) bool {
-			if srv != nil && srv.AllocationCount() >= maxAlloc {
-				log.Printf("turn 配额满 %s", src)
+			if s := srvPtr.Load(); s != nil && s.AllocationCount() >= maxAlloc {
+				if suppressed, ok := rejectLog.Allow("full:" + addrIP(src)); ok {
+					log.Printf("turn 配额满 %s%s", src, suppressedText(suppressed))
+				}
 				return false
 			}
 			if !allocs.Allow(src) {
-				log.Printf("turn 限速 %s", src)
+				if suppressed, ok := rejectLog.Allow("rate:" + addrIP(src)); ok {
+					log.Printf("turn 限速 %s%s", src, suppressedText(suppressed))
+				}
 				return false
 			}
+			log.Printf("turn alloc %s %s", user, src)
 			return true
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{{
@@ -147,6 +153,7 @@ func startServer(addr, user, pass, realm string, relay net.IP) (*turn.Server, st
 		pc.Close()
 		return nil, "", err
 	}
+	srvPtr.Store(srv)
 	log.Printf("stun+turn 监听 %s（中继 %s:%d-%d）", actual, relayIP, relayMinPort, relayMaxPort)
 	return srv, actual, nil
 }
@@ -221,6 +228,68 @@ func privatePeer(_ net.Addr, peerIP net.IP) bool {
 	return false
 }
 
+func addrIP(src net.Addr) string {
+	if ua, ok := src.(*net.UDPAddr); ok && ua.IP != nil {
+		return ua.IP.String()
+	}
+	return src.String()
+}
+
+type logBucket struct {
+	last       time.Time
+	suppressed int
+}
+
+// logLimiter 对高频拒绝日志按 key 限流（每个冷却窗只打首条，并在下次放行时附带抑制计数）。
+type logLimiter struct {
+	mu       sync.Mutex
+	interval time.Duration
+	m        map[string]*logBucket
+}
+
+func newLogLimiter(interval time.Duration) *logLimiter {
+	return &logLimiter{interval: interval, m: map[string]*logBucket{}}
+}
+
+func (l *logLimiter) Allow(key string) (suppressed int, ok bool) {
+	return l.allowAt(key, time.Now())
+}
+
+func (l *logLimiter) allowAt(key string, now time.Time) (suppressed int, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.m[key]
+	if b == nil {
+		if len(l.m) >= 1024 {
+			for k, v := range l.m {
+				if now.Sub(v.last) >= l.interval {
+					delete(l.m, k)
+				}
+			}
+		}
+		if len(l.m) >= 1024 {
+			clear(l.m)
+		}
+		l.m[key] = &logBucket{last: now}
+		return 0, true
+	}
+	if now.Sub(b.last) < l.interval {
+		b.suppressed++
+		return 0, false
+	}
+	suppressed = b.suppressed
+	b.suppressed = 0
+	b.last = now
+	return suppressed, true
+}
+
+func suppressedText(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("（此前已抑制 %d 条）", n)
+}
+
 // allocGate 按源 IP 记 Allocate 时间戳,窗口内超限即拒。
 // pion 只在 Allocate 时回调 QuotaHandler,分配何时释放无从得知,
 // 做不了精确的「并发数/每 IP」;滑动窗口限制新增速率,效果等价——
@@ -237,10 +306,7 @@ func newAllocGate(max int, window time.Duration) *allocGate {
 }
 
 func (g *allocGate) Allow(src net.Addr) bool {
-	key := src.String()
-	if ua, ok := src.(*net.UDPAddr); ok {
-		key = ua.IP.String()
-	}
+	key := addrIP(src)
 	now := time.Now()
 
 	g.mu.Lock()

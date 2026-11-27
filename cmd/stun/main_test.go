@@ -179,3 +179,46 @@ func TestPickRelayFrom(t *testing.T) {
 		t.Fatalf("无可用地址应兜底 127.0.0.1: %s", got)
 	}
 }
+
+func TestPktinfoEviction(t *testing.T) {
+	pc := &pktinfoPC{dst: make(map[udpKey]dstEntry)}
+	now := int64(10_000)
+	staleIP := [4]byte{10, 0, 0, 1}
+	// 先写入 2100 条旧记录，再在超过软上限与清理间隔后触发写入，应淘汰全部过期条目
+	for i := 0; i < 2100; i++ {
+		ua := &net.UDPAddr{IP: net.IPv4(10, 1, byte(i>>8), byte(i)), Port: 10000 + i}
+		pc.record(ua, staleIP, 2, now-pktinfoTTL-10)
+	}
+	pc.record(&net.UDPAddr{IP: net.IPv4(10, 2, 0, 1), Port: 5000}, staleIP, 2, now)
+	if got := len(pc.dst); got != 1 {
+		t.Fatalf("过期条目未淘汰，剩 %d", got)
+	}
+
+	// 全部未过期但突破硬上限时，应强制缩容到不超过软上限
+	for i := 0; i <= pktinfoHardCap; i++ {
+		ua := &net.UDPAddr{IP: net.IPv4(10, 3, byte(i>>8), byte(i)), Port: 20000 + (i % 40000)}
+		pc.record(ua, staleIP, 2, now)
+	}
+	if got := len(pc.dst); got > pktinfoSoftCap+1 {
+		t.Fatalf("突破硬上限未缩容: %d", got)
+	}
+}
+
+func TestLogLimiter(t *testing.T) {
+	lim := newLogLimiter(30 * time.Second)
+	t0 := time.Unix(1000, 0)
+	if sup, ok := lim.allowAt("rate:10.0.0.1", t0); !ok || sup != 0 {
+		t.Fatalf("首次应放行且无抑制: ok=%v sup=%d", ok, sup)
+	}
+	for i := 0; i < 4; i++ {
+		if sup, ok := lim.allowAt("rate:10.0.0.1", t0.Add(time.Duration(i+1)*time.Second)); ok || sup != 0 {
+			t.Fatalf("冷却期内不应放行: i=%d ok=%v", i, ok)
+		}
+	}
+	if _, ok := lim.allowAt("rate:10.0.0.2", t0.Add(2*time.Second)); !ok {
+		t.Fatal("其他 IP 不应受牵连")
+	}
+	if sup, ok := lim.allowAt("rate:10.0.0.1", t0.Add(30*time.Second)); !ok || sup != 4 {
+		t.Fatalf("冷却期结束后应放行并报告抑制数 4: ok=%v sup=%d", ok, sup)
+	}
+}

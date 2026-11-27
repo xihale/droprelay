@@ -25,17 +25,21 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"math/big"
+	randv2 "math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -606,16 +610,15 @@ func apiPeek(w http.ResponseWriter, r *http.Request) {
 
 // ---------- 负载采样:P2P 等待窗的服务端依据 ----------
 //
-// shareweb 决定「P2P 等多久再落 HTTP」时从
-// /api/health 拿 p2pWaitMs。webseed/zip 正从盘上直出大文件时把窗拉长:
-// 那会儿 HTTP 兜底又慢又占磁盘,而 P2P 建链多半只是慢而非死,值得等;
-// 空闲时维持短窗,兜底快进快出。
+// shareweb 决定「直连 HTTP 还是等 P2P」时从 /api/health 拿 p2pWaitMs。
+// 服务器带宽与 CPU 充裕时返回 0（立即走直连 HTTP，不浪费用户等待时间）；
+// 仅当在途直出、近 1 分钟出盘量或主机负载升高时，才拉长 P2P 等待窗由浏览器互传分流。
 
 const (
 	seedLoadWindow = time.Minute
-	waitIdle       = 15 * time.Second
-	waitBusy       = 20 * time.Second
-	waitHeavy      = 45 * time.Second
+	waitIdle       = 0
+	waitBusy       = 15 * time.Second
+	waitHeavy      = 30 * time.Second
 )
 
 type seedSample struct {
@@ -626,41 +629,88 @@ type seedSample struct {
 
 var seedLoad struct {
 	sync.Mutex
-	active  int
-	samples []seedSample
+	active   int
+	samples  []seedSample
+	inFlight atomic.Int64
 }
 
-// seedBegin 直出开始时调;返回的收尾在结束后带字节数调。长传输靠 active
-// 即时反映,落窗样本负责「刚刚忙过」的余温,免得窗来回跳。
-func seedBegin() (finish func(n int64)) {
+type seedTracker struct {
+	start    time.Time
+	reported atomic.Int64
+}
+
+func (t *seedTracker) Add(n int64) {
+	if n <= 0 {
+		return
+	}
+	t.reported.Add(n)
+	seedLoad.inFlight.Add(n)
+}
+
+func (t *seedTracker) Done(total int64) {
+	if prev := t.reported.Swap(0); prev > 0 {
+		seedLoad.inFlight.Add(-prev)
+	}
+	now := time.Now()
+	seedLoad.Lock()
+	defer seedLoad.Unlock()
+	seedLoad.active--
+	if total > 0 {
+		seedLoad.samples = append(seedLoad.samples, seedSample{at: t.start, bytes: total, dur: now.Sub(t.start)})
+	}
+	cutoff := now.Add(-seedLoadWindow)
+	i := 0
+	for ; i < len(seedLoad.samples) && !seedLoad.samples[i].at.After(cutoff); i++ {
+	}
+	seedLoad.samples = seedLoad.samples[i:]
+}
+
+// seedBegin 直出开始时调；在途字节通过 Add 实时记入，结束时调 Done 转为窗口样本。
+func seedBegin() *seedTracker {
 	seedLoad.Lock()
 	seedLoad.active++
 	seedLoad.Unlock()
-	start := time.Now()
-	return func(n int64) {
-		now := time.Now()
-		seedLoad.Lock()
-		defer seedLoad.Unlock()
-		seedLoad.active--
-		if n > 0 {
-			seedLoad.samples = append(seedLoad.samples, seedSample{at: start, bytes: n, dur: now.Sub(start)})
-		}
-		cutoff := now.Add(-seedLoadWindow)
-		i := 0
-		for ; i < len(seedLoad.samples) && !seedLoad.samples[i].at.After(cutoff); i++ {
-		}
-		seedLoad.samples = seedLoad.samples[i:]
-	}
+	return &seedTracker{start: time.Now()}
 }
 
-// p2pWaitFor 是纯策略:active=在途直出数,recentBytes=窗口内出盘字节数。
-// 用字节不用吞吐:样本时长趋零时 bytes/dur 会爆表,而盘的压力本来就是
-// 「最近读了多少」——512MB/min ≈ 持续 8.7MB/s,128MB/min ≈ 2.2MB/s。
-func p2pWaitFor(active, recentBytes int64) time.Duration {
+var hostLoadCache struct {
+	sync.Mutex
+	at    time.Time
+	ratio float64
+}
+
+// hostLoadRatio 读取 1 分钟平均负载与 CPU 核数比值（缓存 2s）；不可用时返回 0。
+func hostLoadRatio() float64 {
+	hostLoadCache.Lock()
+	defer hostLoadCache.Unlock()
+	now := time.Now()
+	if !hostLoadCache.at.IsZero() && now.Sub(hostLoadCache.at) < 2*time.Second {
+		return hostLoadCache.ratio
+	}
+	var ratio float64
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		if fields := strings.Fields(string(b)); len(fields) > 0 {
+			if v, err := strconv.ParseFloat(fields[0], 64); err == nil && v >= 0 {
+				cpus := runtime.NumCPU()
+				if cpus < 1 {
+					cpus = 1
+				}
+				ratio = v / float64(cpus)
+			}
+		}
+	}
+	hostLoadCache.at = now
+	hostLoadCache.ratio = ratio
+	return ratio
+}
+
+// p2pWaitFor 是纯策略：active=在途直出数，recentBytes=近 1 分钟已出+在途字节数，loadRatio=load1/核数。
+// 阈值设置避开单人文件夹 3 路并发（active>=4 才起分流），冗余期直接返回 0 走直连。
+func p2pWaitFor(active, recentBytes int64, loadRatio float64) time.Duration {
 	switch {
-	case active >= 3 || recentBytes >= 512<<20:
+	case active >= 8 || recentBytes >= 512<<20 || loadRatio >= 1.2:
 		return waitHeavy
-	case active >= 1 || recentBytes >= 128<<20:
+	case active >= 4 || recentBytes >= 256<<20 || loadRatio >= 0.7:
 		return waitBusy
 	default:
 		return waitIdle
@@ -669,13 +719,16 @@ func p2pWaitFor(active, recentBytes int64) time.Duration {
 
 func seedSnapshot() (active int64, recentBytes int64) {
 	seedLoad.Lock()
-	defer seedLoad.Unlock()
 	active = int64(seedLoad.active)
 	cutoff := time.Now().Add(-seedLoadWindow)
 	for _, s := range seedLoad.samples {
 		if s.at.After(cutoff) {
 			recentBytes += s.bytes
 		}
+	}
+	seedLoad.Unlock()
+	if cur := seedLoad.inFlight.Load(); cur > 0 {
+		recentBytes += cur
 	}
 	return active, recentBytes
 }
@@ -688,10 +741,12 @@ func apiHealth(w http.ResponseWriter, _ *http.Request) {
 	s := len(trk.swarms)
 	trk.Unlock()
 	active, recentBytes := seedSnapshot()
+	loadRatio := hostLoadRatio()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "rooms": n, "swarms": s,
 		"seedActive": active, "seedBytes": recentBytes,
-		"p2pWaitMs": int64(p2pWaitFor(active, recentBytes) / time.Millisecond),
+		"loadRatio": math.Round(loadRatio*100) / 100,
+		"p2pWaitMs": int64(p2pWaitFor(active, recentBytes, loadRatio) / time.Millisecond),
 	})
 }
 
@@ -790,7 +845,7 @@ func apiP2PEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	if !valid(e.Page, "share", "drop") || len(e.Session) != 12 || !validIH(e.Session+strings.Repeat("0", 28)) ||
 		(e.IH != "" && !validIH(e.IH)) || !valid(e.Event, "start", "source", "route", "complete", "handoff", "fallback", "error", "tracker_warning") ||
-		!valid(e.Source, "", "local", "peer", "http") || !valid(e.Reason, "", "timeout", "no_peer", "quota", "cancel", "torrent", "network", "other") ||
+		!valid(e.Source, "", "local", "peer", "http") || !valid(e.Reason, "", "direct", "timeout", "no_peer", "quota", "cancel", "torrent", "network", "other") ||
 		!valid(e.Local, "", "host", "srflx", "prflx", "relay", "unknown") || !valid(e.Remote, "", "host", "srflx", "prflx", "relay", "unknown") ||
 		e.Elapsed < 0 || e.Elapsed > 86400000 || e.Peers < 0 || e.Peers > 10000 || e.Time != "" {
 		http.Error(w, "invalid event", http.StatusBadRequest)
@@ -825,7 +880,7 @@ type trkConn struct {
 	ws     *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
-	mu     sync.Mutex
+	sendCh chan []byte
 	pids   map[string]string // ihhex → 本连接在该池用的 peerIDhex
 
 	// announce 令牌桶：只在读循环单协程里读写，无需加锁。
@@ -849,20 +904,51 @@ func (c *trkConn) allowAnnounce() bool {
 	return true
 }
 
+func (c *trkConn) writeLoop() {
+	ticker := time.NewTicker(45 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case data := <-c.sendCh:
+			ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+			err := c.ws.Write(ctx, websocket.MessageText, data)
+			cancel()
+			if err != nil {
+				c.cancel()
+				return
+			}
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+			err := c.ws.Ping(ctx)
+			cancel()
+			if err != nil {
+				c.cancel()
+				return
+			}
+		}
+	}
+}
+
 func (c *trkConn) send(v any) bool {
+	if c.sendCh == nil {
+		return false
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
-	defer cancel()
-	if err := c.ws.Write(ctx, websocket.MessageText, data); err != nil {
+	select {
+	case c.sendCh <- data:
+		return true
+	case <-c.ctx.Done():
+		return false
+	default:
+		// 慢连接或死连接写满缓冲：立刻断连，不阻塞其他 peer 的 announce 转发
 		c.cancel()
 		return false
 	}
-	return true
 }
 
 type trkPeer struct {
@@ -886,12 +972,12 @@ const (
 	trkMaxSwarms     = 512
 	trkMaxPeers      = 256
 	trkInterval      = 120 // 秒；node 版默认 intervalMs/1000/5
-	trkPeerIdle      = 25 * time.Minute
+	trkPeerIdle      = 6 * time.Minute
 	trkOfferCap      = 8
 	trkMaxMsg        = 256 << 10
-	trkReadIdleLimit = 15 * time.Minute // 客户端 ~2min 一报，放宽到 15min 容单池静默
-	trkAnnCap        = 256              // 单连接 announce 突发容量
-	trkAnnRate       = 2                // 单连接 announce 回填速率（个/秒）
+	trkReadIdleLimit = 5 * time.Minute // 含 WS Ping 保活（45s），死端更快清理
+	trkAnnCap        = 256             // 单连接 announce 突发容量
+	trkAnnRate       = 2               // 单连接 announce 回填速率（个/秒）
 )
 
 // binStr2Hex：20 字节原始串 → 40 位 hex。JS 端每字节 = 一个码点。
@@ -985,11 +1071,9 @@ func pickOthers(s *trkSwarm, self string, n int) []*trkPeer {
 			ids = append(ids, id)
 		}
 	}
-	for i := len(ids) - 1; i > 0; i-- {
-		jv, _ := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
-		j := int(jv.Int64())
+	randv2.Shuffle(len(ids), func(i, j int) {
 		ids[i], ids[j] = ids[j], ids[i]
-	}
+	})
 	if len(ids) > n {
 		ids = ids[:n]
 	}
@@ -1010,9 +1094,19 @@ func handleTrackerWS(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(trkMaxMsg) // 超限帧直接断连：别等整帧读进内存才发现超标
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &trkConn{ws: ws, ctx: ctx, cancel: cancel, pids: map[string]string{},
-		tokens: trkAnnCap, last: float64(time.Now().Unix())}
-	defer cancel()
+	c := &trkConn{ws: ws, ctx: ctx, cancel: cancel, sendCh: make(chan []byte, 64),
+		pids: map[string]string{}, tokens: trkAnnCap, last: float64(time.Now().Unix())}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.writeLoop()
+	}()
+	defer func() {
+		cancel()
+		ws.CloseNow()
+		wg.Wait()
+	}()
 
 	elog.add("info", "tracker 连接 %s", clientIP(r))
 	defer func() {
@@ -1522,8 +1616,13 @@ func main() {
 		noStore(w, *debug)
 		http.StripPrefix("/app/", shareStatic).ServeHTTP(w, r)
 	})
+	var wsHandler, zHandler http.HandlerFunc
+	var rootFS fs.FS
 	if *webroot != "" {
-		mux.HandleFunc("GET /f/{path...}", webseedHandler(*webroot)) // 旧基准兼容
+		rootFS = os.DirFS(*webroot)
+		wsHandler = webseedHandler(*webroot)
+		zHandler = zipHandler(*webroot)
+		mux.HandleFunc("GET /f/{path...}", wsHandler) // 旧基准兼容
 	}
 
 	// drop 前端（/ 与 /{CODE}）
@@ -1622,7 +1721,7 @@ func main() {
 			noStore(w, *debug)
 			http.StripPrefix("/app/", shareStatic).ServeHTTP(w, r)
 		})
-		smux.HandleFunc("GET /f/{path...}", webseedHandler(*webroot)) // 旧基准兼容
+		smux.HandleFunc("GET /f/{path...}", wsHandler) // 旧基准兼容
 		smux.HandleFunc("GET /api/", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "404 page not found", 404)
 		})
@@ -1638,15 +1737,15 @@ func main() {
 				serveShareSPA(w, r)
 				return
 			}
-			fi, err := fs.Stat(os.DirFS(*webroot), name)
+			fi, err := fs.Stat(rootFS, name)
 			if err == nil && fi.Mode().IsRegular() {
-				webseedHandler(*webroot)(w, r)
+				wsHandler(w, r)
 				return
 			}
 			// 目录 ?zip=1：流式打包（Store 不压缩，USB 盘顺序读一轮，CPU 几乎不动）
 			// 给无目录选择能力的浏览器（手机/Firefox/Safari）当「下载文件夹」兜底
 			if err == nil && fi.IsDir() && r.URL.Query().Get("zip") == "1" {
-				zipHandler(*webroot)(w, r)
+				zHandler(w, r)
 				return
 			}
 			serveShareSPA(w, r)
@@ -1664,72 +1763,65 @@ func main() {
 	go trkJanitor()
 	elog.add("info", "droprelay(webtorrent) 启动，监听 %s（日志上限 %s，webroot %s）", *addr, human(int64(*logmax)), orDefault(*webroot, "未启用"))
 	fmt.Println("droprelay listening on", *addr)
-	log.Fatal((&http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 15 * time.Second}).ListenAndServe())
+	log.Fatal((&http.Server{
+		Addr:              *addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}).ListenAndServe())
 }
 
 // webseedHandler：文件由本进程直出并逐笔记日志——页面里的下载与任何 HTTP
 // 客户端的直接访问是同一条 URL（站点根），这就是「/ 的默认 webseed」。
 func webseedHandler(root string) http.HandlerFunc {
+	fsys := os.DirFS(root)
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := strings.Trim(r.PathValue("path"), "/")
-		fsys := os.DirFS(root)
 		fi, err := fs.Stat(fsys, name)
 		if err != nil || !fi.Mode().IsRegular() {
 			http.Error(w, "404 page not found", 404)
 			return
 		}
 		start := time.Now()
-		cw := &countWriter{ResponseWriter: w}
-		finish := seedBegin()
+		tr := seedBegin()
+		cw := &countWriter{ResponseWriter: w, onBytes: tr.Add}
 		http.ServeFileFS(cw, r, fsys, name)
-		finish(cw.n)
+		tr.Done(cw.n)
 		elog.add("info", "webseed %s %dB %s（%s）", name, cw.n, r.Header.Get("Range"), time.Since(start).Round(time.Millisecond))
 	}
+}
+
+var zipCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 128<<10)
+		return &b
+	},
+}
+
+type zipItem struct {
+	path string
+	rel  string
+	mod  time.Time
 }
 
 // zipHandler：把 webroot 下的一个目录流式打成 zip（Store 存储）。
 // 客户端边收边落盘，服务端不落任何临时文件；中文目录名走 RFC 5987 filename*。
 func zipHandler(root string) http.HandlerFunc {
+	fsys := os.DirFS(root)
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := strings.Trim(r.PathValue("path"), "/")
 		if name == "" {
 			http.Error(w, "404 page not found", 404)
 			return
 		}
-		fsys := os.DirFS(root)
 		if fi, err := fs.Stat(fsys, name); err != nil || !fi.IsDir() {
 			http.Error(w, "404 page not found", 404)
 			return
 		}
-		// 预检只走 stat 不读数据：坏条目（被删/权限）在写响应头之前暴露——
-		// 头一旦发出就无法改口，中途断掉只会让用户拿到 200 的半截坏 zip。
-		// zip 的 Content-Length 拿不出准确值（要么整包预读一遍盘，要么按
-		// Go 的头/描述符编码逐字节复算），继续 chunked 流式，宁可没总进度
-		// 也不把大目录的等待时间翻倍。
+		// 单轮预检只走 stat 不读数据：坏条目（被删/权限）在写响应头之前暴露，
+		// 同时收齐条目清单，避免后面重复 WalkDir + Info。
+		var items []zipItem
 		if err := fs.WalkDir(fsys, name, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				return nil
-			}
-			_, err = d.Info()
-			return err
-		}); err != nil {
-			elog.add("warn", "zip %s 预检失败：%v", name, err)
-			http.Error(w, "500 directory unavailable", 500)
-			return
-		}
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition",
-			mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(name) + ".zip"}))
-		start := time.Now()
-		cw := &countWriter{ResponseWriter: w}
-		finish := seedBegin()
-		defer func() { finish(cw.n) }()
-		zw := zip.NewWriter(cw)
-		var files int
-		walkErr := fs.WalkDir(fsys, name, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -1740,24 +1832,54 @@ func zipHandler(root string) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			rc, err := fsys.Open(p)
-			if err != nil {
-				return err
+			items = append(items, zipItem{
+				path: p,
+				rel:  strings.TrimPrefix(p, name+"/"),
+				mod:  info.ModTime(),
+			})
+			return nil
+		}); err != nil {
+			elog.add("warn", "zip %s 预检失败：%v", name, err)
+			http.Error(w, "500 directory unavailable", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition",
+			mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(name) + ".zip"}))
+		start := time.Now()
+		tr := seedBegin()
+		cw := &countWriter{ResponseWriter: w, onBytes: tr.Add}
+		defer func() { tr.Done(cw.n) }()
+		zw := zip.NewWriter(cw)
+		bufPtr := zipCopyPool.Get().(*[]byte)
+		defer zipCopyPool.Put(bufPtr)
+		buf := *bufPtr
+		var files int
+		var walkErr error
+		for _, it := range items {
+			if err := r.Context().Err(); err != nil {
+				walkErr = err
+				break
 			}
-			defer rc.Close()
-			h := &zip.FileHeader{Name: strings.TrimPrefix(p, name+"/"), Method: zip.Store, Modified: info.ModTime()}
+			rc, err := fsys.Open(it.path)
+			if err != nil {
+				walkErr = err
+				break
+			}
+			h := &zip.FileHeader{Name: it.rel, Method: zip.Store, Modified: it.mod}
 			fw, err := zw.CreateHeader(h)
-			if err != nil {
-				return err
+			if err == nil {
+				_, err = io.CopyBuffer(fw, rc, buf)
 			}
-			if _, err := io.Copy(fw, rc); err != nil {
-				return err
+			rc.Close()
+			if err != nil {
+				walkErr = err
+				break
 			}
 			files++
-			return nil
-		})
-		if cerr := zw.Close(); walkErr == nil {
-			walkErr = cerr
+		}
+		if walkErr == nil {
+			walkErr = zw.Close()
 		}
 		if walkErr != nil {
 			elog.add("warn", "zip %s 中断：%v", name, walkErr)
@@ -1781,14 +1903,39 @@ func noStore(w http.ResponseWriter, force bool) {
 	}
 }
 
-// countWriter 只为 webseed 访问日志计字节数。
+// countWriter 只为 webseed 访问日志与在途流量计字节数；透传 ReadFrom 与 Unwrap 以保留 sendfile 零拷贝。
 type countWriter struct {
 	http.ResponseWriter
-	n int64
+	n       int64
+	onBytes func(int64)
+}
+
+func (c *countWriter) Unwrap() http.ResponseWriter {
+	return c.ResponseWriter
 }
 
 func (c *countWriter) Write(p []byte) (int, error) {
 	n, err := c.ResponseWriter.Write(p)
 	c.n += int64(n)
+	if n > 0 && c.onBytes != nil {
+		c.onBytes(int64(n))
+	}
+	return n, err
+}
+
+func (c *countWriter) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		c.n += n
+		if n > 0 && c.onBytes != nil {
+			c.onBytes(n)
+		}
+		return n, err
+	}
+	n, err := io.Copy(c.ResponseWriter, r)
+	c.n += n
+	if n > 0 && c.onBytes != nil {
+		c.onBytes(n)
+	}
 	return n, err
 }

@@ -72,21 +72,25 @@ export function swarmOpts() {
   return { strategy: 'sequential', uploads: 32, maxWebConns: 1, storeCacheSlots: 2 }
 }
 
-// P2P 等待窗:服务器正忙着从盘上直出文件时拉长——那会儿 HTTP 兜底又慢
-// 又占盘,P2P 建链多半只是慢而非死,值得等;空闲等 15s 覆盖双方 ICE 收集。
-// 策略在服务端算好(p2pWaitMs 字段),这里 15s 缓存一次;端点拿不到就
-// 沿用旧值——服务器不可达时 HTTP 兜底同样要悬,没必要反复打。
+// P2P 等待窗:服务器正忙着从盘上直出文件或负载高时拉长等待由 P2P 分流;
+// 带宽与 CPU 冗余时返回 0,前端直接走 HTTP 不浪费等待时间。5s 缓存 + 并发去重。
 let waitHint = { at: 0, ms: 15000 }
+let waitInflight = null
 export async function p2pWaitMs() {
   const now = Date.now()
-  if (now - waitHint.at < 15000) return waitHint.ms
-  waitHint.at = now
-  try {
-    const r = await withTimeout(fetch('/api/health', { cache: 'no-store' }), 2000)
-    const j = await withTimeout(r.json(), 2000)
-    if (Number.isFinite(j.p2pWaitMs)) waitHint.ms = Math.min(Math.max(j.p2pWaitMs, 0), 120000)
-  } catch { /* 旧值兜底 */ }
-  return waitHint.ms
+  if (now - waitHint.at < 5000) return waitHint.ms
+  if (!waitInflight) {
+    waitInflight = (async () => {
+      try {
+        const r = await withTimeout(fetch('/api/health', { cache: 'no-store' }), 2000)
+        const j = await withTimeout(r.json(), 2000)
+        if (Number.isFinite(j.p2pWaitMs)) waitHint.ms = Math.min(Math.max(j.p2pWaitMs, 0), 120000)
+      } catch { /* 旧值兜底 */ }
+      waitHint.at = Date.now()
+      return waitHint.ms
+    })().finally(() => { waitInflight = null })
+  }
+  return waitInflight
 }
 
 // 与 Go pieceLenPolicy 对齐。做种人少，块按「几十块/文件」来：少 OPFS 文件、少校验。
@@ -129,6 +133,7 @@ export class OneFileStore {
     this.lastChunkIndex = Math.max(0, Math.ceil(this.length / this.chunkLength) - 1)
     this._root = navigator.storage.getDirectory()
     this._fh = null
+    this._writeQ = Promise.resolve()
     this.closed = false
   }
 
@@ -160,7 +165,9 @@ export class OneFileStore {
   }
 
   put(index, buf, cb = () => {}) {
-    this._put(index, buf).then(() => cb(null), err => cb(err))
+    const run = this._writeQ.then(() => this._put(index, buf))
+    this._writeQ = run.catch(() => {})
+    run.then(() => cb(null), err => cb(err))
   }
 
   async _put(index, buf) {

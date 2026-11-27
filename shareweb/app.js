@@ -576,10 +576,22 @@ async function probeHave() {
 let addQ = Promise.resolve()
 
 
+function watchSwarm(t) {
+  if (!t || t._swarmWatched) return
+  const trk = t.discovery && t.discovery.tracker
+  if (!trk || typeof trk.on !== 'function') return
+  t._swarmWatched = true
+  trk.on('update', d => {
+    if (d && d.complete != null) t._swarm = { complete: d.complete, incomplete: d.incomplete, at: Date.now() }
+  })
+}
+
+const TORRENT_READY_MS = 15000
+
 function addTorrent(e, cb) {
   addQ = addQ.then(async () => {
-    // torrent 初始化和 peer 建链各自有上限，避免异常卡住下载队列。
-    const waitMs = await p2pWaitMs()
+    // torrent 初始化有固定上限，避免异常卡住下载或补种队列。
+    const waitMs = TORRENT_READY_MS
     return new Promise(done => {
     const buf = b64ToBuf(e.torrent)
     const opts = {
@@ -611,7 +623,8 @@ function addTorrent(e, cb) {
     }, 50)
     try {
       const t = client.add(buf, opts)
-      t.once('ready', () => { clearTimeout(t0); st.torrents.set(e.ih, t); finish(t) })
+      watchSwarm(t)
+      t.once('ready', () => { clearTimeout(t0); watchSwarm(t); st.torrents.set(e.ih, t); finish(t) })
       t.once('error', err => {
         if (!/duplicate/i.test(err && err.message || '')) { clearTimeout(t0); finish() }
       })
@@ -1005,15 +1018,24 @@ function hasP2P(t) {
 
 function waitPeer(t, ms) {
   if (hasP2P(t)) return Promise.resolve(true)
+  const emptySwarm = d => !!(d && d.complete === 0 && d.incomplete <= 1 && !hasP2P(t) && t.wires.length === 0)
+  if (t._swarm && Date.now() - t._swarm.at < 10000 && emptySwarm(t._swarm)) return Promise.resolve(false)
   return new Promise(res => {
     const armed = new Map()
+    const trk = t.discovery && t.discovery.tracker
     let settled = false
     const timer = setTimeout(() => stop(false), ms)
+    const onUpdate = d => {
+      if (!d || d.complete == null) return
+      t._swarm = { complete: d.complete, incomplete: d.incomplete, at: Date.now() }
+      if (emptySwarm(d)) stop(false)
+    }
     const stop = ok => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       t.removeListener('wire', onWire)
+      if (trk && typeof trk.removeListener === 'function') trk.removeListener('update', onUpdate)
       for (const [w, handlers] of armed) {
         w.removeListener('bitfield', handlers.hit)
         w.removeListener('have', handlers.hit)
@@ -1033,17 +1055,26 @@ function waitPeer(t, ms) {
     }
     const onWire = w => arm(w)
     t.on('wire', onWire)
+    if (trk && typeof trk.on === 'function') trk.on('update', onUpdate)
     for (const w of t.wires) arm(w)
   })
 }
 
 async function pickSource(f) {
   if (st.have.has(f.entry.ih)) return 'local'
+  const existing = st.torrents && st.torrents.get(f.entry.ih)
+  if (existing && !existing.destroyed && hasP2P(existing)) return 'peer'
+  const waitMs = await p2pWaitMs()
+  if (waitMs <= 0) { f.p2pReason = 'direct'; return 'http' }
+  const existed = !!(existing && !existing.destroyed)
   let t
   try { t = await addTorrentP(f.entry) } catch { f.p2pReason = 'torrent'; return 'http' }
   if (!t) { f.p2pReason = 'torrent'; return 'http' }
+  if (existed && !hasP2P(t) && (!t._swarm || Date.now() - t._swarm.at >= 10000) && t.discovery && t.discovery.tracker && typeof t.discovery.tracker.update === 'function') {
+    try { t.discovery.tracker.update() } catch { /* */ }
+  }
   f.p2pReason = 'no_peer'
-  return await waitPeer(t, await p2pWaitMs()) ? 'peer' : 'http'
+  return await waitPeer(t, waitMs) ? 'peer' : 'http'
 }
 
 // ih 的 have 账目：绿标 + 续保留期 + 申请持久化
@@ -1117,6 +1148,7 @@ async function persistSeed(e, blob) {
 async function markSeeded(e, blob) {
   const file = await Promise.resolve(blob)
   try { if (!await persistSeed(e, file)) return false } catch { return false }
+  st.have.add(e.ih)
   let t = st.torrents.get(e.ih)
   if (!t || t.destroyed) {
     try { t = await addTorrentP(e) } catch { t = null }

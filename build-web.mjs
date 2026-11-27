@@ -68,6 +68,70 @@ const lanPatch = {
       return
     }`,
           'ws announce wait')
+        t = mustReplace(t,
+          `    if (opts.event === 'stopped' || opts.event === 'completed') {
+      // Don't include offers with 'stopped' or 'completed' event
+      this._send(params)
+    } else {
+      // Limit the number of offers that are generated, since it can be slow
+      const numwant = Math.min(opts.numwant, 5)
+
+      this._generateOffers(numwant, offers => {
+        params.numwant = numwant
+        params.offers = offers
+        this._send(params)
+      })
+    }`,
+          `    this._lastLeft = opts.left
+    if (opts.event === 'stopped' || opts.event === 'completed' || opts.numwant === 0) {
+      this._wantOffers = 0
+      this._send(params)
+    } else {
+      // 先轻量 announce 拿 complete/incomplete 计数，有对端再按需建 RTCPeerConnection + TURN Allocate
+      this._wantOffers = Math.min(opts.numwant || 5, 3)
+      params.numwant = 0
+      this._send(params)
+    }`,
+          'ws announce lazy offers')
+        t = mustReplace(t,
+          `    if (data.complete != null) {
+      const response = Object.assign({}, data, {
+        announce: this.announceUrl,
+        infoHash: bin2hex(data.info_hash)
+      })
+      this.client.emit('update', response)
+    }`,
+          `    if (data.complete != null) {
+      const response = Object.assign({}, data, {
+        announce: this.announceUrl,
+        infoHash: bin2hex(data.info_hash)
+      })
+      this.client.emit('update', response)
+      if (this._wantOffers > 0) {
+        const cap = this._wantOffers
+        this._wantOffers = 0
+        const isSeeder = this._lastLeft === 0
+        const others = isSeeder ? (data.incomplete || 0) : ((data.complete || 0) + Math.max(0, (data.incomplete || 0) - 1))
+        const pending = this.peers ? Object.keys(this.peers).length : 0
+        const want = Math.min(cap, others) - pending
+        if (want > 0) {
+          this._generateOffers(want, offers => {
+            if (this.destroyed || this.reconnecting || !this.socket || !this.socket.connected) return
+            const offerParams = {
+              action: 'announce',
+              info_hash: this.client._infoHashBinary,
+              peer_id: this.client._peerIdBinary,
+              numwant: want,
+              offers
+            }
+            if (Number.isFinite(this._lastLeft)) offerParams.left = this._lastLeft
+            if (this._trackerId) offerParams.trackerid = this._trackerId
+            this._send(offerParams)
+          })
+        }
+      }
+    }`,
+          'ws announce response demand offers')
       } else {
         t = mustReplace(t,
           `    if (IDLE_CALLBACK) {

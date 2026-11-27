@@ -1732,39 +1732,49 @@ func TestP2PWaitFor(t *testing.T) {
 	const mb = 1 << 20
 	cases := []struct {
 		active, bytes int64
+		loadRatio     float64
 		want          time.Duration
 	}{
-		{0, 0, waitIdle},
-		{0, 64 * mb, waitIdle},  // 余温不够档位
-		{0, 128 * mb, waitBusy}, // 光出盘量也升档
-		{1, 0, waitBusy},        // 一个在途就升档
-		{2, 200 * mb, waitBusy},
-		{3, 0, waitHeavy},        // 在途满三升顶
-		{1, 512 * mb, waitHeavy}, // 出盘量过半 GB 升顶
+		{0, 0, 0.1, waitIdle},
+		{3, 100 * mb, 0.3, waitIdle},  // 单人 3 路并发且余温低，保持直连
+		{0, 256 * mb, 0.1, waitBusy},  // 出盘量达到阈值升 busy
+		{4, 0, 0.1, waitBusy},         // 在途 4 路起分流
+		{0, 0, 0.7, waitBusy},         // CPU 负载 0.7 升 busy
+		{7, 300 * mb, 0.9, waitBusy},
+		{8, 0, 0.1, waitHeavy},        // 在途满 8 升顶
+		{1, 512 * mb, 0.1, waitHeavy}, // 出盘量过半 GB 升顶
+		{0, 0, 1.2, waitHeavy},        // CPU 过载升顶
 	}
 	for _, c := range cases {
-		if got := p2pWaitFor(c.active, c.bytes); got != c.want {
-			t.Fatalf("p2pWaitFor(%d, %dMB) = %v, 要 %v", c.active, c.bytes>>20, got, c.want)
+		if got := p2pWaitFor(c.active, c.bytes, c.loadRatio); got != c.want {
+			t.Fatalf("p2pWaitFor(%d, %dMB, %.2f) = %v, 要 %v", c.active, c.bytes>>20, c.loadRatio, got, c.want)
 		}
 	}
 }
 
 func TestSeedBegin(t *testing.T) {
-	active, _ := seedSnapshot()
-	fin := seedBegin()
+	active, baseBytes := seedSnapshot()
+	tr := seedBegin()
 	if a, _ := seedSnapshot(); a != active+1 {
 		t.Fatalf("在途数没涨: %d -> %d", active, a)
 	}
-	fin(300 << 20)
+	tr.Add(260 << 20)
+	if a, rb := seedSnapshot(); a != active+1 || rb < baseBytes+(260<<20) {
+		t.Fatalf("在途字节应立即计入: active=%d recentBytes=%d", a, rb)
+	}
+	tr.Done(300 << 20)
 	if a, _ := seedSnapshot(); a != active {
 		t.Fatalf("收尾后在途没回落: %d", a)
 	}
-	// 300MB 落窗:升到 busy 档;策略只看字节,不除时长,没有爆表问题
+	// 300MB 落窗：升到 busy 档且无重复计数
 	_, recent := seedSnapshot()
-	if recent < 300<<20 {
+	if recent < baseBytes+(300<<20) {
 		t.Fatalf("窗口字节数没记上: %d", recent)
 	}
-	if got := p2pWaitFor(0, recent); got != waitBusy {
+	if recent >= baseBytes+(560<<20) {
+		t.Fatalf("在途与样本字节重复计算: %d", recent)
+	}
+	if got := p2pWaitFor(0, 300<<20, 0); got != waitBusy {
 		t.Fatalf("300MB 应升 busy 档,得 %v", got)
 	}
 }
@@ -1790,6 +1800,9 @@ func TestP2PEventLog(t *testing.T) {
 	if got := send(valid); got != http.StatusNoContent {
 		t.Fatalf("valid event: %d", got)
 	}
+	if got := send(`{"page":"share","session":"012345abcdef","event":"source","source":"http","reason":"direct","elapsed_ms":2}`); got != http.StatusNoContent {
+		t.Fatalf("direct reason event: %d", got)
+	}
 	if got := send(`{"page":"share","session":"012345abcdef","event":"source","reason":"secret\nmessage"}`); got != http.StatusBadRequest {
 		t.Fatalf("invalid reason: %d", got)
 	}
@@ -1801,11 +1814,87 @@ func TestP2PEventLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("expected one persisted event, got %d", len(lines))
+	if len(lines) != 2 {
+		t.Fatalf("expected two persisted events, got %d", len(lines))
 	}
 	var event p2pEvent
 	if err := json.Unmarshal([]byte(lines[0]), &event); err != nil || event.Time == "" || event.Reason != "no_peer" {
 		t.Fatalf("invalid persisted event: %s (%v)", lines[0], err)
+	}
+}
+
+type readerFromRecorder struct {
+	*httptest.ResponseRecorder
+	rfUsed bool
+}
+
+func (r *readerFromRecorder) ReadFrom(src io.Reader) (int64, error) {
+	r.rfUsed = true
+	return io.Copy(r.ResponseRecorder, src)
+}
+
+func TestCountWriterReadFromAndUnwrap(t *testing.T) {
+	inner := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
+	cw := &countWriter{ResponseWriter: inner}
+	if cw.Unwrap() != inner {
+		t.Fatal("Unwrap 应返回底层 ResponseWriter")
+	}
+	n, err := cw.ReadFrom(strings.NewReader("hello sendfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inner.rfUsed || n != 14 || cw.n != 14 {
+		t.Fatalf("ReadFrom 异常: rfUsed=%v n=%d cw.n=%d", inner.rfUsed, n, cw.n)
+	}
+
+	plain := httptest.NewRecorder()
+	cwPlain := &countWriter{ResponseWriter: plain}
+	n2, err := cwPlain.ReadFrom(strings.NewReader("fallback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 8 || cwPlain.n != 8 || plain.Body.String() != "fallback" {
+		t.Fatalf("ReadFrom 回退异常: n=%d cw.n=%d body=%q", n2, cwPlain.n, plain.Body.String())
+	}
+}
+
+func TestZipHandlerAbortsOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "a.bin"), bytes.Repeat([]byte("A"), 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("GET", "/sub?zip=1", nil).WithContext(ctx)
+	req.SetPathValue("path", "sub")
+	rec := httptest.NewRecorder()
+	zipHandler(dir)(rec, req)
+	if rec.Body.Len() != 0 {
+		t.Fatalf("已取消请求不应写入 zip 正文，实际写入 %d 字节", rec.Body.Len())
+	}
+}
+
+func TestTrackerNonBlockingSendOnStalledPeer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &trkConn{ctx: ctx, cancel: cancel, sendCh: make(chan []byte, 2)}
+	if !c.send(map[string]any{"n": 1}) || !c.send(map[string]any{"n": 2}) {
+		t.Fatal("缓冲未满应发送成功")
+	}
+	start := time.Now()
+	if c.send(map[string]any{"n": 3}) {
+		t.Fatal("缓冲已满应非阻塞失败并断连")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("慢连接 send 阻塞过久: %v", time.Since(start))
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("缓冲满后应取消连接上下文")
 	}
 }
