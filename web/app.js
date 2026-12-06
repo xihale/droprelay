@@ -235,7 +235,8 @@ async function sweepTTL() {
   const cutoff = now - 24 * 3600 * 1000
   try {
     const db = await idbOpen()
-    const rq = db.transaction('files', 'readwrite').objectStore('files').openKeyCursor()
+    // 必须是 openCursor：key cursor 上 delete() 会抛 InvalidStateError
+    const rq = db.transaction('files', 'readwrite').objectStore('files').openCursor()
     rq.onsuccess = () => {
       const c = rq.result
       if (!c) { saveStamps(); return }
@@ -261,7 +262,8 @@ function idbGet(id) {
 async function idbKeep(ids) { // 清掉房间里已不存在的缓存
   try {
     const db = await idbOpen()
-    const rq = db.transaction('files', 'readwrite').objectStore('files').openKeyCursor()
+    // 同 sweepTTL：key cursor 的 delete() 抛 InvalidStateError，导致清理循环首条即中断
+    const rq = db.transaction('files', 'readwrite').objectStore('files').openCursor()
     rq.onsuccess = () => {
       const c = rq.result
       if (!c) return
